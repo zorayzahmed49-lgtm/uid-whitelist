@@ -1,0 +1,17 @@
+.env
+data/
+*.db
+__pycache__/
+*.pyc
+.venv/
+venv/
+captures/*.bin
+captures/*.hex
+captures/*.dec.bin
+captures/*.info.txt
+!captures/.gitkeep
+proto/*_pb2.py
+proto/*_pb2.pyi
+!proto/.gitkeep
+*.pem
+.DS_Store
