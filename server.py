@@ -97,12 +97,12 @@ async def whitelist_check(
         return False, "not_bound"
     if device["expires_at"] < time.time():
         return False, "expired"
-    if hwid:
-        if device["hwid"] and device["hwid"] != hwid:
+    strict = os.environ.get("STRICT_HWID", "0").strip() in ("1", "true", "True", "yes")
+    if hwid and device.get("hwid"):
+        if device["hwid"] != hwid:
             return False, "hwid_mismatch"
-    else:
-        if device["hwid"]:
-            return False, "hwid_required"
+    elif strict and device.get("hwid") and not hwid:
+        return False, "hwid_required"
     ip = get_client_ip()
     if not check_ip_drift(uid, ip):
         return False, "ip_drift"
@@ -116,7 +116,9 @@ def pick_upstream(lock_region: Optional[str], path: str) -> str:
         return UPSTREAMS["login"]
     if region in ("ind", "in", "india"):
         return UPSTREAMS["ind"]
-    return UPSTREAMS["us"]
+    if region in ("br", "us", "na", "sac", "brazil"):
+        return UPSTREAMS["us"]
+    return UPSTREAMS["common"]
 
 
 def pick_relay_url(lock_region: Optional[str]) -> Optional[str]:
@@ -143,12 +145,9 @@ async def forward_request(
         return resp.status, resp_headers, data
 
 
-def encrypted_reject(reason: str) -> Response:
-    plain = build_rejection_body(reason)
-    try:
-        body = encrypt_aes_cbc(plain)
-    except Exception:
-        body = plain
+def plain_reject(reason: str) -> Response:
+    """Garena clients expect plain protobuf on the response path."""
+    body = build_rejection_body(reason)
     return Response(body, status=403, content_type="application/octet-stream")
 
 
@@ -167,7 +166,7 @@ async def major_login():
         plain = decrypt_aes_cbc(raw)
     except Exception as e:
         await db.log("error", f"MajorLogin decrypt fail: {e}", ip=ip)
-        return encrypted_reject("decrypt_fail")
+        return plain_reject("decrypt_fail")
 
     parsed = parse_login_request(plain)
     if not parsed.get("resolved"):
@@ -176,7 +175,7 @@ async def major_login():
             f"MajorLogin UID unresolved candidates={parsed.get('candidates')} jwt={bool(parsed.get('jwt'))}",
             ip=ip,
         )
-        return encrypted_reject("uid_unresolved")
+        return plain_reject("uid_unresolved")
 
     uid = str(parsed.get("account_id") or "")
     hwid = resolve_hwid(parsed)
@@ -185,7 +184,7 @@ async def major_login():
     allowed, reason = await whitelist_check(uid, hwid, bucket="login")
     if not allowed:
         await db.log("warn", f"MajorLogin denied: {reason}", uid=uid, ip=ip)
-        return encrypted_reject(reason)
+        return plain_reject(reason)
 
     upstream = pick_upstream(lock_region, "/MajorLogin")
     headers = dict(request.headers)
@@ -210,15 +209,19 @@ async def major_login():
         "POST", f"{upstream}/MajorLogin", headers, out_body
     )
 
+    # Upstream responses are PLAIN protobuf — do not AES-decrypt/re-encrypt
     relay = pick_relay_url(lock_region if isinstance(lock_region, str) else None)
     try:
-        resp_plain = decrypt_aes_cbc(resp_body)
-        resp_plain = build_login_response(
-            resp_plain, RELEASE_VERSION, relay_url=relay, is_get_login_data=False
+        resp_body = build_login_response(
+            resp_body, RELEASE_VERSION, relay_url=relay, is_get_login_data=False
         )
-        resp_body = encrypt_aes_cbc(resp_plain)
-    except Exception:
-        pass
+    except Exception as e:
+        await db.log(
+            "error",
+            f"MajorLoginRes parse/inject fail: {e} hex={resp_body[:64].hex()}",
+            uid=uid,
+            ip=ip,
+        )
 
     await db.log("info", f"MajorLogin ok uid={uid}", uid=uid, ip=ip)
     return Response(resp_body, status=status, headers=resp_headers)
@@ -236,7 +239,7 @@ async def get_login_data():
     parsed = parse_login_request(plain)
     if not parsed.get("resolved"):
         await db.log("warn", "GetLoginData UID unresolved", ip=ip)
-        return encrypted_reject("uid_unresolved")
+        return plain_reject("uid_unresolved")
 
     uid = str(parsed.get("account_id") or "")
     hwid = resolve_hwid(parsed)
@@ -245,7 +248,7 @@ async def get_login_data():
     allowed, reason = await whitelist_check(uid, hwid, bucket="login")
     if not allowed:
         await db.log("warn", f"GetLoginData denied: {reason}", uid=uid, ip=ip)
-        return encrypted_reject(reason)
+        return plain_reject(reason)
 
     upstream = pick_upstream(lock_region, "/GetLoginData")
     headers = dict(request.headers)
@@ -259,15 +262,19 @@ async def get_login_data():
         "POST", f"{upstream}/GetLoginData", headers, raw
     )
 
+    # Upstream responses are PLAIN protobuf
     try:
-        resp_plain = decrypt_aes_cbc(resp_body)
-        resp_plain = build_login_response(
-            resp_plain, RELEASE_VERSION, is_get_login_data=True
+        resp_body = build_login_response(
+            resp_body, RELEASE_VERSION, is_get_login_data=True
         )
-        resp_plain = inject_get_login_data_urls(resp_plain, GIN_HOST)
-        resp_body = encrypt_aes_cbc(resp_plain)
-    except Exception:
-        pass
+        resp_body = inject_get_login_data_urls(resp_body, GIN_HOST)
+    except Exception as e:
+        await db.log(
+            "error",
+            f"GetLoginDataRes parse/inject fail: {e} hex={resp_body[:64].hex()}",
+            uid=uid,
+            ip=ip,
+        )
 
     await db.log("info", f"GetLoginData ok uid={uid}", uid=uid, ip=ip)
     return Response(resp_body, status=status, headers=resp_headers)
@@ -304,6 +311,30 @@ async def proxy_any(subpath: str):
 @app.route("/health")
 async def health():
     return jsonify({"ok": True, "ts": time.time()})
+
+
+@app.route("/health/env")
+async def health_env():
+    """Report which DEVICE_* / RELAY_* vars are set (values withheld)."""
+    device_keys = [
+        "DEVICE_MODEL", "DEVICE_GPU", "DEVICE_GPU_VERSION", "DEVICE_CPU",
+        "DEVICE_RAM", "DEVICE_DPI", "DEVICE_SCREEN_W", "DEVICE_SCREEN_H",
+        "DEVICE_LIB_PATH", "DEVICE_APK_SIG", "DEVICE_SIGNATURE",
+        "DEVICE_OS", "DEVICE_CARRIER", "DEVICE_CONNECTION", "DEVICE_ARCH",
+    ]
+    other_keys = [
+        "AES_KEY", "AES_IV", "PROTO_MODE", "RELEASE_VERSION",
+        "RELAY_URL_BR", "RELAY_URL_SG", "GIN_HOST", "STRICT_HWID",
+    ]
+    device = {k: ("set" if os.environ.get(k) else "missing") for k in device_keys}
+    other = {k: ("set" if os.environ.get(k) else "missing") for k in other_keys}
+    return jsonify({
+        "ok": True,
+        "proto_mode": PROTO_MODE,
+        "device_spoof": device,
+        "config": other,
+        "device_spoof_active": any(v == "set" for v in device.values()),
+    })
 
 
 def mount_portal(main_app: Quart, database: Database) -> None:
