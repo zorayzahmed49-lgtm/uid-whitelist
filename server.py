@@ -19,7 +19,14 @@ from aes_utils import decrypt_aes_cbc, encrypt_aes_cbc, validate_aes_env
 from auth import check_rate_limit, check_ip_drift, LOGIN_LIMIT, PROXY_LIMIT
 from db import Database
 from portal import create_portal
-from proto_mode import parse_login_request, build_rejection_body
+from proto_mode import (
+    parse_login_request,
+    build_rejection_body,
+    build_login_response,
+    overwrite_device_fields,
+    inject_get_login_data_urls,
+    PROTO_MODE,
+)
 
 PORT = int(os.environ.get("PORT") or os.environ.get("SERVER_PORT") or 8000)
 HOST = os.environ.get("HOST", "0.0.0.0")
@@ -27,6 +34,28 @@ RELEASE_VERSION = os.environ.get("RELEASE_VERSION", "OB56")
 CERT_PATH = os.environ.get("CERT_PATH", "")
 KEY_PATH = os.environ.get("KEY_PATH", "")
 DB_PATH = os.environ.get("DB_PATH", "./data.db")
+
+RELAY_URL_BR = os.environ.get("RELAY_URL_BR", "")
+RELAY_URL_SG = os.environ.get("RELAY_URL_SG", "")
+GIN_HOST = os.environ.get("GIN_HOST", "gin.garenanow.live")
+
+DEVICE_SPOOF = {
+    "device_model": os.environ.get("DEVICE_MODEL") or None,
+    "gpu": os.environ.get("DEVICE_GPU") or None,
+    "gpu_version": os.environ.get("DEVICE_GPU_VERSION") or None,
+    "cpu_info": os.environ.get("DEVICE_CPU") or None,
+    "total_ram": int(os.environ["DEVICE_RAM"]) if os.environ.get("DEVICE_RAM") else None,
+    "dpi": int(os.environ["DEVICE_DPI"]) if os.environ.get("DEVICE_DPI") else None,
+    "screen_w": int(os.environ["DEVICE_SCREEN_W"]) if os.environ.get("DEVICE_SCREEN_W") else None,
+    "screen_h": int(os.environ["DEVICE_SCREEN_H"]) if os.environ.get("DEVICE_SCREEN_H") else None,
+    "lib_path": os.environ.get("DEVICE_LIB_PATH") or None,
+    "apk_signature": os.environ.get("DEVICE_APK_SIG") or None,
+    "signature": os.environ.get("DEVICE_SIGNATURE") or None,
+    "os_info": os.environ.get("DEVICE_OS") or None,
+    "carrier": os.environ.get("DEVICE_CARRIER") or None,
+    "connection": os.environ.get("DEVICE_CONNECTION") or None,
+    "arch": os.environ.get("DEVICE_ARCH") or None,
+}
 
 UPSTREAMS = {
     "ind": "https://client.ind.freefiremobile.com",
@@ -41,6 +70,9 @@ app = Quart(__name__)
 
 
 def get_client_ip() -> str:
+    xci = request.headers.get("X-Client-IP", "").strip()
+    if xci:
+        return xci
     xff = request.headers.get("X-Forwarded-For", "")
     if xff:
         return xff.split(",")[0].strip()
@@ -85,6 +117,15 @@ def pick_upstream(lock_region: Optional[str], path: str) -> str:
     if region in ("ind", "in", "india"):
         return UPSTREAMS["ind"]
     return UPSTREAMS["us"]
+
+
+def pick_relay_url(lock_region: Optional[str]) -> Optional[str]:
+    region = (lock_region or "").lower()
+    if region in ("br", "sac", "brazil"):
+        return RELAY_URL_BR or RELAY_URL_SG or None
+    if region in ("sg", "ind", "in", "india", "bd", "pk", "th", "vn", "id"):
+        return RELAY_URL_SG or RELAY_URL_BR or None
+    return RELAY_URL_SG or RELAY_URL_BR or None
 
 
 async def forward_request(
@@ -154,9 +195,31 @@ async def major_login():
     if hwid:
         headers["X-HWID"] = hwid
 
+    out_body = raw
+    if PROTO_MODE == "pyc":
+        spoofed = overwrite_device_fields(
+            plain, {k: v for k, v in DEVICE_SPOOF.items() if v is not None}
+        )
+        if spoofed != plain:
+            try:
+                out_body = encrypt_aes_cbc(spoofed)
+            except Exception:
+                out_body = raw
+
     status, resp_headers, resp_body = await forward_request(
-        "POST", f"{upstream}/MajorLogin", headers, raw
+        "POST", f"{upstream}/MajorLogin", headers, out_body
     )
+
+    relay = pick_relay_url(lock_region if isinstance(lock_region, str) else None)
+    try:
+        resp_plain = decrypt_aes_cbc(resp_body)
+        resp_plain = build_login_response(
+            resp_plain, RELEASE_VERSION, relay_url=relay, is_get_login_data=False
+        )
+        resp_body = encrypt_aes_cbc(resp_plain)
+    except Exception:
+        pass
+
     await db.log("info", f"MajorLogin ok uid={uid}", uid=uid, ip=ip)
     return Response(resp_body, status=status, headers=resp_headers)
 
@@ -195,6 +258,17 @@ async def get_login_data():
     status, resp_headers, resp_body = await forward_request(
         "POST", f"{upstream}/GetLoginData", headers, raw
     )
+
+    try:
+        resp_plain = decrypt_aes_cbc(resp_body)
+        resp_plain = build_login_response(
+            resp_plain, RELEASE_VERSION, is_get_login_data=True
+        )
+        resp_plain = inject_get_login_data_urls(resp_plain, GIN_HOST)
+        resp_body = encrypt_aes_cbc(resp_plain)
+    except Exception:
+        pass
+
     await db.log("info", f"GetLoginData ok uid={uid}", uid=uid, ip=ip)
     return Response(resp_body, status=status, headers=resp_headers)
 
