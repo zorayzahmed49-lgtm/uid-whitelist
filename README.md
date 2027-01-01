@@ -4,8 +4,8 @@ Single-process async relay that gates Free Fire login/proxy traffic by UID white
 
 - **Public port only**: Hypercorn on `$PORT` (default 8000), TLS self-signed if no cert provided.
 - **Portal**: `/api/*` and `/admin` are mounted on the same app (single public port).
-- **Storage**: SQLite (`./data.db` / `$DB_PATH`), auto-migrated.
-- **Crypto**: AES-CBC via env `AES_KEY` / `AES_IV`.
+- **Storage**: SQLite (`./data.db` / `$DB_PATH`), auto-migrated, WAL mode.
+- **Crypto**: AES-CBC via env `AES_KEY` / `AES_IV` (required at boot).
 - **Protobuf**: `PROTO_MODE=raw` (byte-level) or `pyc` (drop real `LoginRes_pb2.py` etc. into `./proto/`).
 
 ## Architecture
@@ -13,39 +13,24 @@ Single-process async relay that gates Free Fire login/proxy traffic by UID white
 ```
 Client ──TLS──▶ :$PORT  (server.py)
                    │
-                   ├─ POST /MajorLogin      ──AES decrypt──▶ whitelist ──▶ upstream (loginbp / region)
+                   ├─ POST /MajorLogin      ──AES decrypt──▶ whitelist ──▶ upstream
                    ├─ POST /GetLoginData
                    ├─ ANY  /proxy/*
                    │
                    └─ portal routes (/api/*, /admin)
-                         ├─ POST /api/register
-                         ├─ POST /api/bind
-                         ├─ GET  /api/auth-by-ip
-                         ├─ POST /api/heartbeat
-                         └─ GET  /admin  (basic auth)
 ```
 
-Upstreams (chosen by `lock_region` from JWT or header):
+`ReleaseVersion` is forced to `OB56`. Login denials return AES-encrypted MajorLoginRes-shaped bodies.
 
-| Region | Host |
-|--------|------|
-| ind    | client.ind.freefiremobile.com |
-| else   | client.us.freefiremobile.com |
-| login  | loginbp.ggblueshark.com |
-
-`ReleaseVersion` is forced to `OB56` (or `$RELEASE_VERSION`) on every forward. `X-UID` is set when known.
-
-## Quick start (local)
+## Quick start
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
+cp .env.example .env   # AES_KEY is required
 mkdir -p data proto captures
 python server.py
 ```
-
-Relay + portal: `https://127.0.0.1:8000` (self-signed)
 
 ```bash
 curl -k -X POST https://127.0.0.1:8000/api/register \
@@ -53,41 +38,27 @@ curl -k -X POST https://127.0.0.1:8000/api/register \
   -d '{"email":"you@example.com","password":"secret12"}'
 ```
 
-## PROTO_MODE
+## Rate limits
 
-- **raw** (default): pure-Python field walk. No compiled protos required.
-- **pyc**: drop `LoginRes_pb2.py` into `./proto/` and set `PROTO_MODE=pyc`.
+| Bucket | Default |
+|--------|---------|
+| login (`/MajorLogin`, `/GetLoginData`) | 10 / min / UID |
+| proxy (`/proxy/*`) | 600 / min / UID |
 
-```bash
-python tools/import_capture.py --hex '<hex>' --name major_ob56 --decrypt
-```
+## Known limitations
 
-## Security
+- **Railway TCP proxy has no client IP.** `X-Forwarded-For` is often missing or shared; IP-drift and same-/24 checks are weaker on Railway TCP. Prefer platforms that pass the real remote address, or terminate TLS at an edge that injects `X-Forwarded-For`.
+- **`PROTO_MODE=pyc` needs real protos from the current APK.** Drop matching `LoginRes_pb2.py` / `LoginResNew_pb2.py` into `./proto/`. Without them the server falls back to `raw` byte walking.
+- **AES key rotates with game builds.** Set `AES_KEY` / `AES_IV` from the current client; the process **exits at boot** if `AES_KEY` is unset.
+- **UID resolution requires a JWT match** (or an explicit JWT claim). Payload-only numeric guesses are rejected and logged as `uid_unresolved`.
 
-- 1 device per UID / 1 UID per user
-- 30-day bind (`BIND_DAYS`)
-- Rate limit 10/min per UID
-- IP /24 drift throttle
-- Blacklist + admin basic-auth
-
-## Docker
-
-```bash
-docker build -t ff-relay .
-docker run -d -p 8000:8000 -e ADMIN_PASS=strong -v $(pwd)/data:/app/data ff-relay
-```
-
-## Railway
+## Deploy – Railway
 
 1. Deploy from this GitHub repo
 2. Volume at `/app/data`
 3. Env from `.env.example` (`ADMIN_PASS`, `AES_KEY`, `AES_IV`, `DB_PATH=/app/data/data.db`)
 4. TCP proxy if client needs raw TLS on the port
 
-## Wispbyte
+## Deploy – Wispbyte
 
-Startup: `python server.py`  ·  Set `SERVER_PORT`  ·  Persistent disk for SQLite  ·  Same env vars
-
-## Client
-
-Point emulator at `host:port`. Drop real OB56 protos into `./proto/` only for `PROTO_MODE=pyc`.
+Startup: `python server.py` · Set `SERVER_PORT` · Persistent disk for SQLite · Same env vars

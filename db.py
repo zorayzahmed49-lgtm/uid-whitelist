@@ -67,6 +67,8 @@ class Database:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(self.path)
         self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA journal_mode=WAL")
+        await self._conn.execute("PRAGMA synchronous=NORMAL")
         await self._conn.executescript(SCHEMA)
         await self._conn.commit()
 
@@ -105,7 +107,6 @@ class Database:
     async def bind_device(
         self, user_id: int, uid: str, hwid: str, expires_at: float
     ) -> bool:
-        # Enforce max 1 device per UID (global) and per user
         cur = await self.conn.execute("SELECT id FROM devices WHERE uid = ?", (uid,))
         if await cur.fetchone():
             return False
