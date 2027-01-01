@@ -7,14 +7,13 @@ PROTO_MODE=raw  -> pure-python byte manipulation (default, always works)
 from __future__ import annotations
 
 import os
-import struct
+import re
 from typing import Optional, Tuple
 
 PROTO_MODE = os.environ.get("PROTO_MODE", "raw").lower()
 
 
 def _find_varint(data: bytes, start: int = 0) -> Tuple[int, int]:
-    """Read protobuf varint starting at `start`. Returns (value, bytes_consumed)."""
     result = 0
     shift = 0
     i = start
@@ -39,72 +38,115 @@ def _encode_varint(value: int) -> bytes:
     return bytes(out)
 
 
-def extract_account_id_raw(payload: bytes) -> Optional[str]:
-    """
-    Best-effort extraction of account_id from decrypted MajorLogin body.
-    Looks for common field tags that hold the numeric UID / account string.
-    """
-    # Common patterns observed in Free Fire login packets:
-    # - string field (tag wire-type 2) containing purely numeric account_id
+def _walk_fields(data: bytes, depth: int = 0, max_depth: int = 4) -> list[tuple[int, str, object]]:
+    out: list[tuple[int, str, object]] = []
     i = 0
-    candidates: list[str] = []
-    while i < len(payload) - 2:
-        tag = payload[i]
+    while i < len(data) - 1:
+        tag = data[i]
         wire = tag & 0x07
         field = tag >> 3
         i += 1
-        if wire == 0:  # varint
-            val, n = _find_varint(payload, i)
-            i += n
-            if field in (1, 2, 3, 4, 5) and val > 10000:
-                candidates.append(str(val))
-        elif wire == 2:  # length-delimited
-            length, n = _find_varint(payload, i)
-            i += n
-            if length > 0 and i + length <= len(payload):
-                chunk = payload[i : i + length]
-                i += length
-                try:
-                    s = chunk.decode("utf-8")
-                    if s.isdigit() and len(s) >= 8:
-                        candidates.append(s)
-                except Exception:
-                    pass
-            else:
+        if field == 0:
+            break
+        if wire == 0:
+            val, n = _find_varint(data, i)
+            if n == 0:
                 break
-        elif wire == 5:  # 32-bit
+            i += n
+            out.append((field, "varint", val))
+        elif wire == 2:
+            length, n = _find_varint(data, i)
+            if n == 0:
+                break
+            i += n
+            if length < 0 or i + length > len(data):
+                break
+            chunk = data[i : i + length]
+            i += length
+            try:
+                s = chunk.decode("utf-8")
+                out.append((field, "string", s))
+            except Exception:
+                out.append((field, "bytes", chunk))
+                if depth < max_depth and len(chunk) >= 2:
+                    out.extend(_walk_fields(chunk, depth + 1, max_depth))
+        elif wire == 5:
+            if i + 4 > len(data):
+                break
             i += 4
-        elif wire == 1:  # 64-bit
+        elif wire == 1:
+            if i + 8 > len(data):
+                break
             i += 8
         else:
             break
-    return candidates[0] if candidates else None
+    return out
+
+
+def extract_account_id_raw(payload: bytes) -> Optional[str]:
+    candidates: list[str] = []
+    for field, kind, val in _walk_fields(payload):
+        if kind == "string" and isinstance(val, str):
+            if val.isdigit() and len(val) >= 8:
+                candidates.append(val)
+        elif kind == "varint" and isinstance(val, int):
+            if val > 10_000_000:
+                candidates.append(str(val))
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for c in candidates:
+        if c not in seen:
+            seen.add(c)
+            uniq.append(c)
+    return uniq[0] if uniq else None
+
+
+def extract_all_account_candidates(payload: bytes) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for field, kind, val in _walk_fields(payload):
+        c = None
+        if kind == "string" and isinstance(val, str) and val.isdigit() and len(val) >= 8:
+            c = val
+        elif kind == "varint" and isinstance(val, int) and val > 10_000_000:
+            c = str(val)
+        if c and c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out
 
 
 def extract_jwt_from_payload(payload: bytes) -> Optional[str]:
-    """Locate a JWT-looking string inside the decrypted body."""
     try:
         text = payload.decode("utf-8", errors="ignore")
     except Exception:
         return None
-    # JWT is three base64url segments joined by dots
-    import re
     m = re.search(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", text)
     return m.group(0) if m else None
 
 
+def extract_hwid_raw(payload: bytes) -> Optional[str]:
+    for field, kind, val in _walk_fields(payload):
+        if kind != "string" or not isinstance(val, str):
+            continue
+        s = val.strip()
+        if len(s) >= 16 and (
+            s.startswith("Google|")
+            or s.startswith("Android|")
+            or re.fullmatch(r"[0-9a-fA-F-]{16,64}", s)
+            or re.fullmatch(r"[0-9a-fA-F]{32,64}", s)
+        ):
+            return s
+    return None
+
+
 def inject_release_version_raw(payload: bytes, version: str = "OB56") -> bytes:
-    """
-    Attempt to locate an existing ReleaseVersion string field and replace it.
-    If not found, append a simple string field (field number 99) as best-effort.
-    """
     target = version.encode("utf-8")
     i = 0
     while i < len(payload) - 2:
         start = i
         tag = payload[i]
         wire = tag & 0x07
-        field = tag >> 3
         i += 1
         if wire == 2:
             length, n = _find_varint(payload, i)
@@ -114,11 +156,10 @@ def inject_release_version_raw(payload: bytes, version: str = "OB56") -> bytes:
                 try:
                     s = chunk.decode("utf-8")
                     if s.startswith("OB") and len(s) <= 8:
-                        # replace in place if same length, else rebuild
                         new_chunk = target
                         new_len = _encode_varint(len(new_chunk))
                         return (
-                            payload[: start]
+                            payload[:start]
                             + bytes([tag])
                             + new_len
                             + new_chunk
@@ -138,12 +179,16 @@ def inject_release_version_raw(payload: bytes, version: str = "OB56") -> bytes:
             i += 8
         else:
             break
-    # append synthetic field 99 (string)
     tag = (99 << 3) | 2
     return payload + bytes([tag]) + _encode_varint(len(target)) + target
 
 
-# ---- pyc mode (optional compiled protos) ----
+def build_rejection_body(reason: str = "forbidden") -> bytes:
+    body = bytes([(1 << 3) | 0]) + _encode_varint(3)
+    msg = reason.encode("utf-8")
+    body += bytes([(2 << 3) | 2]) + _encode_varint(len(msg)) + msg
+    return body
+
 
 _pb2 = None
 _pb2_new = None
@@ -164,9 +209,23 @@ if PROTO_MODE == "pyc":
 
 
 def parse_login_request(payload: bytes) -> dict:
-    """
-    Return dict with at least 'account_id' (str|None) and optionally other fields.
-    """
+    jwt_str = extract_jwt_from_payload(payload)
+    hwid = extract_hwid_raw(payload)
+    jwt_uid: Optional[str] = None
+    lock_region = None
+
+    if jwt_str:
+        try:
+            import jwt as pyjwt
+            claims = pyjwt.decode(jwt_str, options={"verify_signature": False})
+            for k in ("account_id", "uid", "sub", "accountId"):
+                if claims.get(k) is not None:
+                    jwt_uid = str(claims[k])
+                    break
+            lock_region = claims.get("lock_region") or claims.get("region") or claims.get("lockRegion")
+        except Exception:
+            pass
+
     if PROTO_MODE == "pyc" and _pb2 is not None:
         try:
             msg = _pb2.LoginReq()  # type: ignore
@@ -174,13 +233,39 @@ def parse_login_request(payload: bytes) -> dict:
             account_id = getattr(msg, "account_id", None) or getattr(msg, "uid", None)
             if account_id is not None:
                 account_id = str(account_id)
-            return {"account_id": account_id, "raw": False}
+            if jwt_uid and account_id and account_id != jwt_uid:
+                account_id = jwt_uid
+            resolved = bool(account_id)
+            return {
+                "account_id": account_id or jwt_uid,
+                "jwt": jwt_str,
+                "hwid": hwid,
+                "lock_region": lock_region,
+                "resolved": resolved or bool(jwt_uid),
+                "raw": False,
+            }
         except Exception:
             pass
-    # raw fallback
-    account_id = extract_account_id_raw(payload)
-    jwt = extract_jwt_from_payload(payload)
-    return {"account_id": account_id, "jwt": jwt, "raw": True}
+
+    candidates = extract_all_account_candidates(payload)
+    account_id = None
+    resolved = False
+    if jwt_uid:
+        account_id = jwt_uid
+        resolved = True
+    elif candidates:
+        account_id = None
+        resolved = False
+
+    return {
+        "account_id": account_id,
+        "jwt": jwt_str,
+        "hwid": hwid,
+        "lock_region": lock_region,
+        "resolved": resolved,
+        "candidates": candidates,
+        "raw": True,
+    }
 
 
 def build_login_response(original: bytes, force_version: str = "OB56") -> bytes:
