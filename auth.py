@@ -9,15 +9,19 @@ import time
 from collections import defaultdict
 from typing import Optional
 
-# In-memory rate limit: uid -> list of timestamps
-_rate_buckets: dict[str, list[float]] = defaultdict(list)
-RATE_LIMIT = int(os.environ.get("RATE_LIMIT_PER_MIN", "10"))
+# bucket -> uid -> list of timestamps
+_rate_buckets: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
 RATE_WINDOW = 60.0
+_last_prune = 0.0
+PRUNE_INTERVAL = 120.0
 
-# IP drift tracking: uid -> last /24
-_ip_last_net: dict[str, str] = {}
-_ip_drift_count: dict[str, int] = defaultdict(int)
+LOGIN_LIMIT = int(os.environ.get("RATE_LIMIT_LOGIN", "10"))
+PROXY_LIMIT = int(os.environ.get("RATE_LIMIT_PROXY", "600"))
+
+# IP drift: uid -> (last_net, drift_count, window_start)
+_ip_state: dict[str, tuple[str, int, float]] = {}
 MAX_IP_DRIFT = int(os.environ.get("MAX_IP_DRIFT", "5"))
+IP_DRIFT_WINDOW = float(os.environ.get("IP_DRIFT_WINDOW", str(24 * 3600)))
 
 
 def hash_password(password: str, salt: Optional[str] = None) -> str:
@@ -40,15 +44,40 @@ def generate_api_key() -> str:
     return secrets.token_urlsafe(32)
 
 
-def check_rate_limit(uid: str) -> bool:
-    """Return True if under limit, False if exceeded."""
+def _prune_buckets(now: float) -> None:
+    global _last_prune
+    if now - _last_prune < PRUNE_INTERVAL:
+        return
+    _last_prune = now
+    empty_buckets: list[str] = []
+    for bucket, uids in _rate_buckets.items():
+        dead: list[str] = []
+        for uid, times in uids.items():
+            uids[uid] = [t for t in times if now - t < RATE_WINDOW]
+            if not uids[uid]:
+                dead.append(uid)
+        for uid in dead:
+            del uids[uid]
+        if not uids:
+            empty_buckets.append(bucket)
+    for b in empty_buckets:
+        del _rate_buckets[b]
+
+
+def check_rate_limit(uid: str, bucket: str = "login", limit: int | None = None) -> bool:
+    """
+    Return True if under limit for this uid+bucket.
+    bucket: "login" (default 10/min) or "proxy" (default 600/min).
+    """
+    if limit is None:
+        limit = LOGIN_LIMIT if bucket == "login" else PROXY_LIMIT
     now = time.time()
-    bucket = _rate_buckets[uid]
-    # prune old
-    _rate_buckets[uid] = [t for t in bucket if now - t < RATE_WINDOW]
-    if len(_rate_buckets[uid]) >= RATE_LIMIT:
+    _prune_buckets(now)
+    times = _rate_buckets[bucket][uid]
+    times[:] = [t for t in times if now - t < RATE_WINDOW]
+    if len(times) >= limit:
         return False
-    _rate_buckets[uid].append(now)
+    times.append(now)
     return True
 
 
@@ -56,30 +85,33 @@ def ip_to_net24(ip: str) -> str:
     parts = ip.split(".")
     if len(parts) == 4:
         return ".".join(parts[:3])
-    # IPv6 fallback – treat full as net
     return ip
 
 
 def check_ip_drift(uid: str, ip: str) -> bool:
     """
-    Allow same /24 freely. Count distinct /24 changes.
-    Return True if still allowed, False if too many drifts.
+    Allow same /24 freely. Count distinct /24 changes within a rolling window.
+    Window resets after IP_DRIFT_WINDOW seconds (default 24h).
     """
     net = ip_to_net24(ip)
-    last = _ip_last_net.get(uid)
-    if last is None:
-        _ip_last_net[uid] = net
+    now = time.time()
+    state = _ip_state.get(uid)
+    if state is None:
+        _ip_state[uid] = (net, 0, now)
         return True
-    if last == net:
+    last_net, count, window_start = state
+    if now - window_start > IP_DRIFT_WINDOW:
+        _ip_state[uid] = (net, 0, now)
         return True
-    _ip_drift_count[uid] += 1
-    _ip_last_net[uid] = net
-    return _ip_drift_count[uid] <= MAX_IP_DRIFT
+    if last_net == net:
+        return True
+    count += 1
+    _ip_state[uid] = (net, count, window_start)
+    return count <= MAX_IP_DRIFT
 
 
 def reset_ip_drift(uid: str) -> None:
-    _ip_last_net.pop(uid, None)
-    _ip_drift_count.pop(uid, None)
+    _ip_state.pop(uid, None)
 
 
 def same_net24(ip1: str, ip2: str) -> bool:
