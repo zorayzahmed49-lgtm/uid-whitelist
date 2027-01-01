@@ -91,6 +91,31 @@ def create_portal(db: Database, app: Optional[Quart] = None) -> Quart:
         await db.log("info", f"bound uid={uid} hwid={hwid}", uid=uid, ip=request.remote_addr)
         return jsonify({"ok": True, "expires_at": expires, "days": BIND_DAYS})
 
+    @app.route("/api/rebind", methods=["POST"])
+    async def rebind():
+        data = await request.get_json(force=True, silent=True) or {}
+        api_key = data.get("api_key") or ""
+        uid = str(data.get("uid") or "").strip()
+        hwid = str(data.get("hwid") or "").strip()
+        if not api_key or not uid or not hwid:
+            return jsonify({"ok": False, "error": "api_key, uid, hwid required"}), 400
+        user = await db.get_user_by_api_key(api_key)
+        if not user:
+            return jsonify({"ok": False, "error": "invalid api_key"}), 403
+        if await db.is_blacklisted(uid, hwid):
+            return jsonify({"ok": False, "error": "uid/hwid blacklisted"}), 403
+        device = await db.get_device(uid)
+        if device and device["user_id"] != user["id"]:
+            return jsonify({"ok": False, "error": "uid owned by another account"}), 403
+        if device:
+            await db.unbind_uid(uid)
+        expires = time.time() + BIND_DAYS * 86400
+        ok = await db.bind_device(user["id"], uid, hwid, expires)
+        if not ok:
+            return jsonify({"ok": False, "error": "rebind failed"}), 409
+        await db.log("info", f"rebound uid={uid} hwid={hwid}", uid=uid, ip=request.remote_addr)
+        return jsonify({"ok": True, "expires_at": expires, "days": BIND_DAYS})
+
     @app.route("/api/auth-by-ip", methods=["GET"])
     async def auth_by_ip():
         uid = request.args.get("uid", "").strip()
@@ -152,7 +177,7 @@ form.inline{display:inline}
 </style></head><body>
 <h1>Free Fire Relay – Admin</h1>
 <p>Server time: {{ now }}</p>
-<h2>Users &amp; Devices</h2>
+<h2>Users & Devices</h2>
 <table><tr><th>Email</th><th>UID</th><th>HWID</th><th>Expires</th><th>Last IP</th><th>Last Seen</th><th>Actions</th></tr>
 {% for u in users %}
 <tr>
