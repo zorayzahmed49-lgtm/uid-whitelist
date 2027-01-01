@@ -268,11 +268,146 @@ def parse_login_request(payload: bytes) -> dict:
     }
 
 
-def build_login_response(original: bytes, force_version: str = "OB56") -> bytes:
+_DEVICE_FIELD_MAP = {
+    "device_model": ("device_model", "deviceModel", "model", "systemhardware"),
+    "gpu": ("gpu", "gpu_name", "gpuName"),
+    "gpu_version": ("gpu_version", "gpuVersion"),
+    "cpu_info": ("cpu_info", "cpuInfo", "cpu"),
+    "total_ram": ("total_ram", "totalRam", "ram"),
+    "dpi": ("dpi", "density"),
+    "screen_w": ("screen_w", "screenWidth", "width"),
+    "screen_h": ("screen_h", "screenHeight", "height"),
+    "lib_path": ("lib_path", "libPath"),
+    "apk_signature": ("apk_signature", "apkSignature"),
+    "signature": ("signature", "sign"),
+    "os_info": ("os_info", "osInfo", "systemsoftware"),
+    "carrier": ("carrier", "telecomoper", "telecom"),
+    "connection": ("connection", "network"),
+    "arch": ("arch", "cpu_abi", "cpuAbi"),
+}
+
+
+def _set_first_attr(msg, names: tuple[str, ...], value) -> bool:
+    for n in names:
+        if hasattr(msg, n):
+            try:
+                setattr(msg, n, value)
+                return True
+            except Exception:
+                continue
+    return False
+
+
+def overwrite_device_fields(payload: bytes, device: dict) -> bytes:
+    if PROTO_MODE != "pyc" or _pb2 is None:
+        return payload
+    try:
+        msg = _pb2.LoginReq()  # type: ignore
+        msg.ParseFromString(payload)
+    except Exception:
+        return payload
+    for logical, names in _DEVICE_FIELD_MAP.items():
+        if logical not in device or device[logical] is None:
+            continue
+        _set_first_attr(msg, names, device[logical])
+    try:
+        return msg.SerializeToString()
+    except Exception:
+        return payload
+
+
+def _replace_or_append_string_field(payload: bytes, field_num: int, value: str) -> bytes:
+    target = value.encode("utf-8")
+    tag_byte = (field_num << 3) | 2
+    i = 0
+    while i < len(payload) - 1:
+        start = i
+        tag = payload[i]
+        wire = tag & 0x07
+        field = tag >> 3
+        i += 1
+        if wire == 2:
+            length, n = _find_varint(payload, i)
+            i += n
+            if length >= 0 and i + length <= len(payload):
+                if field == field_num:
+                    return (
+                        payload[:start]
+                        + bytes([tag_byte])
+                        + _encode_varint(len(target))
+                        + target
+                        + payload[i + length :]
+                    )
+                i += length
+            else:
+                break
+        elif wire == 0:
+            _, n = _find_varint(payload, i)
+            i += n
+        elif wire == 5:
+            i += 4
+        elif wire == 1:
+            i += 8
+        else:
+            break
+    return payload + bytes([tag_byte]) + _encode_varint(len(target)) + target
+
+
+def inject_major_login_res_urls(payload: bytes, relay_url: str | None = None) -> bytes:
+    if not relay_url:
+        return payload
     if PROTO_MODE == "pyc" and _pb2 is not None:
         try:
             msg = _pb2.LoginRes()  # type: ignore
-            msg.ParseFromString(original)
+            msg.ParseFromString(payload)
+            for name in ("uf_10", "serverUrl", "server_url", "ServerUrl"):
+                if hasattr(msg, name):
+                    setattr(msg, name, relay_url)
+                    break
+            return msg.SerializeToString()
+        except Exception:
+            pass
+    return _replace_or_append_string_field(payload, field_num=10, value=relay_url)
+
+
+def inject_get_login_data_urls(payload: bytes, gin_host: str = "gin.garenanow.live") -> bytes:
+    if PROTO_MODE == "pyc" and _pb2 is not None:
+        try:
+            mod = _pb2_new or _pb2
+            for cls_name in ("GetLoginDataRes", "LoginRes", "LoginDataRes"):
+                if hasattr(mod, cls_name):
+                    msg = getattr(mod, cls_name)()
+                    msg.ParseFromString(payload)
+                    if hasattr(msg, "uf_63"):
+                        nested = getattr(msg, "uf_63")
+                        if hasattr(nested, "uf_2"):
+                            nested.uf_2 = gin_host
+                    for name in ("uf_2", "gin_host", "ginHost"):
+                        if hasattr(msg, name):
+                            setattr(msg, name, gin_host)
+                    return msg.SerializeToString()
+        except Exception:
+            pass
+    return _replace_or_append_string_field(payload, field_num=2, value=gin_host)
+
+
+def build_login_response(
+    original: bytes,
+    force_version: str = "OB56",
+    *,
+    relay_url: str | None = None,
+    is_get_login_data: bool = False,
+) -> bytes:
+    body = original
+    if is_get_login_data:
+        body = inject_get_login_data_urls(body)
+    else:
+        body = inject_major_login_res_urls(body, relay_url)
+
+    if PROTO_MODE == "pyc" and _pb2 is not None:
+        try:
+            msg = _pb2.LoginRes()  # type: ignore
+            msg.ParseFromString(body)
             if hasattr(msg, "release_version"):
                 msg.release_version = force_version
             elif hasattr(msg, "ReleaseVersion"):
@@ -280,4 +415,4 @@ def build_login_response(original: bytes, force_version: str = "OB56") -> bytes:
             return msg.SerializeToString()
         except Exception:
             pass
-    return inject_release_version_raw(original, force_version)
+    return inject_release_version_raw(body, force_version)
